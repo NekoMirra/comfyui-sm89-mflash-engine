@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+build/
+rust_runtime/target/
+rust_runtime/.cargo/config.toml
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.so
+test_outputs/
+*.pt
+*.png
+.DS_Store
+Thumbs.db
