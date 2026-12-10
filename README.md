@@ -24,7 +24,15 @@
 | **SM89 PTX + MFlashKV（独立脚本热态）** | Run 2 | **19.87 s** | **4.89–4.93 s/it** | **0.43 s** | **20.30 s** | **29.77 GB** | **9.02 s** | **5.30×** | 连续多轮 0 警告 0 OOM，`peak_alloc=1486 MB` |
 | **线上 ComfyUI HTTP API（冷/热，含队列与 PNG 写盘）** | Run 1 / 2 | — | — | — | **36.64 s / 22.43 s** | — | — | **4.80×** | MFlashKV 命中率 **95.1%**（DiT 内 99.6%+），预取有效率 **99.96%** |
 
-### 1.2 Qwen-Image-2.1（6.9 GB INT8 ConvRot，1024×1024，4 步，`euler/simple`）
+### 1.2 Qwen-Image-2.1 BF16 + LoRA + 4.1 GB KVCache（13.25 GB BF16，25 步 `euler/simple`，零量化比特级无损）
+
+| 方案 | 轮次 | 采样耗时 | 单步耗时 | 端到端总耗时 | 磁盘读量 | 相对基线 | 精度验证（vs 修复上游双重 LoRA 后的真值） |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 原生 DynamicVRAM + 旧引擎 | Run 1 | 178.73 s | 6.55 s/it | **207.05 s** | 312.7 GB | 1.00× | 基准（且 8 GB 显存触发 ComfyUI 第 0 步双重 LoRA Bug） |
+| **SM89 纯 BF16 一次性 LoRA 烘焙缓存（冷启）** | Run 1 | **52.56–57.95 s** | **1.84–2.04 s/it** | **63.10–69.17 s** | **23.1 GB** | 采样 **3.40×** | **`rel_err = 0.00000000` / `max_diff = 0.00000000`** |
+| **SM89 纯 BF16 一次性 LoRA 烘焙缓存（热态）** | Run 2 | **52.11–55.13 s** | **2.00–2.11 s/it** | **52.92–56.09 s** | **0 GB** | 端到端 **3.91×** | 全 32 块 × Step 0/1 严格比特级一致，`peak=2680–2751 MB` |
+
+### 1.3 Qwen-Image-2.1（6.9 GB INT8 ConvRot，1024×1024，4 步，`euler/simple`）
 
 | 方案 | 轮次 | 采样耗时 | 单步耗时 | VAE 解码 | 端到端总耗时 | 相对基线 | 画质对比（vs 基线） |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -33,7 +41,7 @@
 
 > 同一套默认环境变量自动适配两类模型：`V_max <= 128` 离群门控自动在 `Qwen-Image-2.1` 全量启用 Per-Token-K Sage2++（`256/256` 命中），而在高 `V` 离群的 4 步蒸馏 FP8 模型上自动回退 cuDNN Flash 避免精度漂移。
 
-### 1.3 单算子微基准（RTX 4060 Laptop SM89）
+### 1.4 单算子微基准（RTX 4060 Laptop SM89）
 
 | 算子 / 路径 | 典型形状 | 基线 | SM89 PTX / Rust | 加速比 | 精度 |
 |---|---|---:|---:|---:|---|
@@ -83,7 +91,9 @@ flowchart LR
    - **Tier-3 2-Block Lookahead**：跳过 Tier-1/Tier-2 块，仅对真实磁盘缺页块提交异步 `IoBatch`。
 3. **无损变长 CFG 批处理（`python/comfyui_bridge.py`）**
    - 自动将 `QwenImage` 变长 `pos`/`neg` 条件对齐打包为单次 `B=2` 前向（整网权重读取减半），注意力层按各自有效 token 长度拆分执行无掩码 FlashAttention，保持数值零损。
-4. **SM89 0-Spill 裸 PTX 内核（`csrc/`）**
+4. **纯 BF16+LoRA 一次性烘焙缓存与双缓冲异步流水线（`python/q21_bf16_cache.py`）**
+   - 针对 13.25 GB BF16 `Qwen-Image-2.1` + 多 LoRA + 4.1 GB 可写 `KVCacheModel` 工作流：第 0 步一次性合并全部 LoRA 到连续纯 BF16 块（默认 `SM89_PTX_BF16_GEMM_MODE=bf16`，零量化、比特级无损），存入可分页宿主内存（`SM89_PTX_BF16_PIN_GB=0`，零 WDDM 锁页 OOM 压力），由双 `416 MiB` 锁页中转缓冲 + 后台线程 + 独立 H2D 流全重叠推入显存；严格按权重/LoRA 补丁指纹失效，且自动保护 `comfy_writable` `KVCacheModel` 不被踢出显存/内存。
+5. **SM89 0-Spill 裸 PTX 内核（`csrc/`）**
    - 所有内核经 `ptxas -v` 验证 **`0 bytes spill stores, 0 bytes spill loads`**。
    - `ptx_gemm.cu`：`mma.sync.aligned.m16n8k32` 4× INT8 / 2× FP8 Tensor Core + ConvRot-256 Hadamard 融合 + L2 Persistence Window。
    - `ptx_sage2pp_attn.cu`：Smooth-Q/K + Per-Token `K_scale` + Split-KV 零拷贝 + 自动 `V_max` 离群门控。
@@ -124,6 +134,10 @@ git clone https://github.com/NekoMirra/comfyui-sm89-mflash-engine.git
 | `SM89_MFLASH_TIER1_VRAM_GB` | `auto` | Tier-1 VRAM 锁区上限（`auto` 留 3.4 GiB 激活余量） |
 | `SM89_MFLASH_PIN_CAP_GB` | `auto` | Tier-2 Pinned RAM 上限（`auto` 留 >=5 GiB 系统内存防 WDDM OOM） |
 | `SM89_PTX_CFG_BATCH` | `1` | 无损变长 CFG 批处理（权重读量减半） |
+| `SM89_PTX_BF16_INT8_CACHE` | `1` | 启用 Qwen-Image-2.1 BF16+LoRA 一次性烘焙缓存 + 异步双缓冲流水线 |
+| `SM89_PTX_BF16_GEMM_MODE` | `bf16` | 烘焙精度：`bf16`（默认纯 BF16 比特级无损）/ `w8a16`（半内存）/ `w8a8` |
+| `SM89_PTX_BF16_CACHE_GB` | `14.5` | 烘焙宿主缓存上限（GiB，纯 BF16 32 块需 13.0 GiB） |
+| `SM89_PTX_BF16_PIN_GB` | `0` | 烘焙块直接锁页上限（默认 `0` 全走可分页+双锁页中转，杜绝 WDDM OOM） |
 | `SM89_PTX_FP8_MODE` | `int8` | FP8 权重在线计算模式：`int8`（4× 最快）/ `fp8`（2×）/ `w8a16` / `off` |
 | `SM89_PTX_DIT_FUSED` | `1` | DiT 融合算子（2-Pass AdaLN / NHD RMSNorm+RoPE / Gated Residual） |
 | `SM89_PTX_ATTN_MODE` | `1` | Sage2++ PV 累加模式：`1`（FP32 高精度）/ `0`（FP16 高速） |

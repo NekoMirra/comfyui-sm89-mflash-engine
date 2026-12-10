@@ -1071,20 +1071,83 @@ def _patch_qwen21_dit_fused() -> None:
             and not bool(getattr(mod.weight._params, "transposed", False))
         )
 
+    from . import q21_bf16_cache
+    _q21_blocks_tls = threading.local()
+    orig_q21_model_fwd = qwen21_mod.QwenImage21Transformer2DModel._forward
+
+    import comfy.model_prefetch as _mp_q21
+    _orig_make_pq = _mp_q21.make_prefetch_queue
+
+    def _sm89_q21_make_prefetch_queue(units, device, transformer_options):
+        if _is_enabled() and q21_bf16_cache.is_enabled() and units:
+            new_units = []
+            changed = False
+            for u in units:
+                if isinstance(u, tuple) and u and isinstance(u[0], qwen21_mod.QwenImage21TransformerBlock):
+                    if q21_bf16_cache.is_block_baked(u[0]):
+                        # Strip baked DiT block so ComfyUI prefetches ONLY KVCache slots (0 NVMe/LoRA reads!)
+                        rest = u[1:]
+                        new_units.append(rest if len(rest) > 1 else (rest[0] if rest else None))
+                        changed = True
+                        continue
+                elif isinstance(u, qwen21_mod.QwenImage21TransformerBlock) and q21_bf16_cache.is_block_baked(u):
+                    new_units.append(None)
+                    changed = True
+                    continue
+                new_units.append(u)
+            if changed:
+                units = new_units
+        return _orig_make_pq(units, device, transformer_options)
+
+    _mp_q21.make_prefetch_queue = _sm89_q21_make_prefetch_queue
+
+    def ptx_q21_model_forward(self, x, *args, **kwargs):
+        prev_blks = getattr(_q21_blocks_tls, "blocks", None)
+        blks = self.transformer_blocks
+        _q21_blocks_tls.blocks = blks
+        if _is_enabled() and q21_bf16_cache.is_enabled() and x.is_cuda:
+            q21_bf16_cache.prefetch_next_baked_block(blks, 0, x.device)
+        try:
+            return orig_q21_model_fwd(self, x, *args, **kwargs)
+        finally:
+            _q21_blocks_tls.blocks = prev_blks
+
+    qwen21_mod.QwenImage21Transformer2DModel._forward = ptx_q21_model_forward
+
     def ptx_q21_block_forward(self, x, mod, pe, attn_fn, prefix_len, transformer_options={}):
         if (
             not _is_enabled()
             or _q21_state["disabled"]
-            or not convrot_enabled
-            or prefix_len != 0
             or mm_mod.in_training
             or not _is_sm89_cuda(x)
             or x.ndim != 3
-            or (x.shape[-1] & 255) != 0
+            or (x.shape[-1] & 127) != 0
             or x.shape[-1] > 4096
-            or not self.img_mlp.fused
             or transformer_options.get("patches", {}).get("attn1_patch")
         ):
+            return orig_q21_block_forward(self, x, mod, pe, attn_fn, prefix_len, transformer_options)
+
+        # Fast path A: Baked Per-Channel INT8 Pinned Cache for BF16/FP16 + LoRA QwenImage21
+        bf16_ok = getattr(self, "_sm89_q21_bf16_eligible", None)
+        if bf16_ok is None:
+            bf16_ok = q21_bf16_cache.is_eligible_bf16_q21_block(self)
+            self._sm89_q21_bf16_eligible = bf16_ok
+        if bf16_ok and q21_bf16_cache.is_enabled():
+            try:
+                return q21_bf16_cache.forward_bf16_q21_block(
+                    self, x, mod, pe, attn_fn, prefix_len, transformer_options,
+                    getattr(_q21_blocks_tls, "blocks", None),
+                    _SplitKVPrefixAttn, qwen21_mod, _STATS,
+                )
+            except RuntimeError as e:
+                if "aimdo memory compile error" in str(e):
+                    _q21_state["disabled"] = True
+                    logger.warning("[SM89 PTX] Qwen2.1 aimdo compile error in bf16_block_forward; falling back permanently")
+                    return orig_q21_block_forward(self, x, mod, pe, attn_fn, prefix_len, transformer_options)
+                raise
+
+        # Fast path B: Native ConvRot-256 INT8 checkpoint
+        if not convrot_enabled or prefix_len != 0 or (x.shape[-1] & 255) != 0 or not self.img_mlp.fused:
             return orig_q21_block_forward(self, x, mod, pe, attn_fn, prefix_len, transformer_options)
         try:
             return _ptx_q21_block_forward_inner(self, x, mod, pe, attn_fn, prefix_len, transformer_options)
@@ -1224,14 +1287,14 @@ def _patch_file_prefetch() -> None:
 
     utils_mod.load_torch_file = ptx_load_torch_file
 def _cleanup_all_runtime_caches() -> None:
-    from . import direct_io
+    from . import direct_io, q21_bf16_cache
     from .prefetch_scheduler import clear_prefetch_caches
     from .rust_bridge import release_rust_buffers
     from .vae_fastpath import clear_vae_caches
 
     # CUDA 已进入错误状态时释放缓存会再次抛出，清理阶段不允许中断解释器
-    for fn in (clear_resident_weight_cache, clear_workspace_cache, clear_vae_caches,
-               clear_prefetch_caches, direct_io.reset_mflash_tracking, release_rust_buffers):
+    for fn in (clear_resident_weight_cache, q21_bf16_cache.clear_cache, clear_workspace_cache,
+               clear_vae_caches, clear_prefetch_caches, direct_io.reset_mflash_tracking, release_rust_buffers):
         try:
             fn()
         except Exception:
@@ -1351,18 +1414,22 @@ def _patch_mflash_lookahead() -> None:
         def mflash_q21_blk_fwd(self, *a, **kw):
             blks = getattr(q21_tls, "blocks", None)
             if blks is not None and _is_enabled():
-                to = kw.get("transformer_options") if "transformer_options" in kw else (a[5] if len(a) > 5 else None)
-                if isinstance(to, dict) and "block_index" in to:
-                    direct_io.prefetch_block_ahead(blks, int(to["block_index"]), lookahead=lookahead)
+                from . import q21_bf16_cache
+                if not q21_bf16_cache.all_blocks_baked(blks):
+                    to = kw.get("transformer_options") if "transformer_options" in kw else (a[5] if len(a) > 5 else None)
+                    if isinstance(to, dict) and "block_index" in to:
+                        direct_io.prefetch_block_ahead(blks, int(to["block_index"]), lookahead=lookahead)
             return orig_q21_blk(self, *a, **kw)
 
         def mflash_q21_model_fwd(self, *a, **kw):
             if not _is_enabled():
                 return orig_q21_fwd(self, *a, **kw)
+            from . import q21_bf16_cache
             prev = getattr(q21_tls, "blocks", None)
             blks = self.transformer_blocks
             q21_tls.blocks = blks
-            direct_io.prefetch_block_ahead(blks, -1, lookahead=lookahead)
+            if not q21_bf16_cache.all_blocks_baked(blks):
+                direct_io.prefetch_block_ahead(blks, -1, lookahead=lookahead)
             try:
                 return orig_q21_fwd(self, *a, **kw)
             finally:
@@ -1417,8 +1484,9 @@ def install() -> bool:
         _patch_memory_lifecycle()
         mflash_on = os.environ.get("SM89_MFLASH_IO", os.environ.get("SM89_DIRECT_IO", "1")).strip().lower() not in ("0", "false", "off", "no")
         if mflash_on:
-            from . import direct_io
+            from . import direct_io, q21_bf16_cache
             direct_io.install()
+            direct_io.register_skip_pin_predicate(q21_bf16_cache.should_skip_comfy_pin)
         else:
             _patch_file_prefetch()
         _patch_attention()

@@ -33,6 +33,40 @@ _ORIG_PIN_MEMORY = None
 _ORIG_VBAR_FAULT = None
 _EXCL_MIN_VBAR_BYTES = 0
 _TIER1_VRAM_BYTES = 0
+_PIN_CAP_AUTO = False
+_PIN_CAP_REFRESHED = False
+_SKIP_PIN_PREDICATE = None  # Optional callable(module) -> bool (e.g. BF16+LoRA INT8 cached modules)
+
+
+def register_skip_pin_predicate(fn) -> None:
+    global _SKIP_PIN_PREDICATE
+    _SKIP_PIN_PREDICATE = fn
+
+
+def _refresh_auto_pin_cap_if_needed() -> None:
+    global _PIN_CAP_REFRESHED
+    if not _PIN_CAP_AUTO or _PIN_CAP_REFRESHED:
+        return
+    _PIN_CAP_REFRESHED = True
+    try:
+        import comfy.model_management as mm
+        if mm.DISABLE_PINNED_MEMORY:
+            return
+        avail_gb = _available_ram_bytes() / float(1 << 30)
+        if avail_gb <= 0:
+            return
+        # Leave >= 5.0 GiB OS/WDDM/Python headroom; clamp to [4.5, 6.5] GiB so cuMemAllocHost never OOMs on WDDM
+        target_gb = max(4.5, min(6.5, avail_gb - 5.0))
+        cap_bytes = int(target_gb * (1 << 30))
+        if cap_bytes > mm.MAX_PINNED_MEMORY:
+            mm.MAX_PINNED_MEMORY = cap_bytes
+            logger.info(
+                "[SM89 MFlashKV] refreshed post-boot MAX_PINNED_MEMORY to %.2f GiB (avail=%.2f GiB)",
+                cap_bytes / float(1 << 30),
+                avail_gb,
+            )
+    except Exception:
+        pass
 
 _FILE_ID_BY_OBJ: Dict[Any, int] = {}
 _BLOCK_SLICES_CACHE: Dict[int, List[Tuple[Any, int, int, int]]] = {}
@@ -90,6 +124,7 @@ def _resolve_file_id(file_obj: Any) -> int:
         fid = rb.mflash_register_file(path)
         _FILE_ID_BY_OBJ[key] = fid
         if fid >= 0:
+            _refresh_auto_pin_cap_if_needed()
             logger.info("[SM89 MFlashKV] registered file_id=%d path=%s (%.2f GB)",
                         fid, path, os.path.getsize(path) / (1 << 30))
         return fid
@@ -229,7 +264,7 @@ def _available_ram_bytes() -> int:
 
 def install() -> bool:
     global _INSTALLED, _ORIG_READ, _ORIG_STEAL_PIN, _ORIG_PIN_MEMORY, _ORIG_VBAR_FAULT
-    global _EXCL_MIN_VBAR_BYTES, _TIER1_VRAM_BYTES
+    global _EXCL_MIN_VBAR_BYTES, _TIER1_VRAM_BYTES, _PIN_CAP_AUTO
     with _LOCK:
         if _INSTALLED:
             return True
@@ -267,7 +302,18 @@ def install() -> bool:
                 def _exclusive_tier1_vbar_fault(alloc):
                     vbar, addr, sz = alloc
                     if vbar.max_size > _EXCL_MIN_VBAR_BYTES:
-                        if (addr - vbar.base_addr) + sz > _TIER1_VRAM_BYTES:
+                        # Shrink Tier-1 VBAR budget when a large writable KVCacheModel is loaded
+                        # so KVCacheModel and DiT do not thrash each other out of 8 GB VRAM.
+                        t1_limit = _TIER1_VRAM_BYTES
+                        for lm in getattr(mm, "current_loaded_models", ()):
+                            m_obj = getattr(lm, "model", None)
+                            rm = getattr(m_obj, "model", None) if m_obj is not None else None
+                            if rm is not None and getattr(rm, "comfy_writable", False):
+                                kv_sz = int(getattr(m_obj, "model_size", lambda: 0)())
+                                if kv_sz > (512 << 20):
+                                    t1_limit = max(1 << 30, _TIER1_VRAM_BYTES - min(kv_sz, _TIER1_VRAM_BYTES - (1 << 30)))
+                                    break
+                        if (addr - vbar.base_addr) + sz > t1_limit:
                             return None
                     return _ORIG_VBAR_FAULT(alloc)
 
@@ -303,6 +349,9 @@ def install() -> bool:
                     if mp is not None and mp.get("pin") is not None and mp.get("registered", False):
                         return True
                 if not getattr(module, "_pin_state", {}).get("writable", False):
+                    # Skip pinning modules already cached in our Baked BF16+LoRA INT8 Pinned Cache
+                    if _SKIP_PIN_PREDICATE is not None and _SKIP_PIN_PREDICATE(module):
+                        return False
                     # Exclusive Tier-1/Tier-2: never duplicate a permanently VRAM-resident module in Pinned RAM!
                     if _is_module_tier1_vram(module):
                         return False
@@ -320,9 +369,9 @@ def install() -> bool:
                             # First try reclaiming inactive models' pins without touching active model
                             mm.ensure_pin_registerable(need, evict_active=False)
                             if mm.TOTAL_PINNED_MEMORY + need > max_pin:
-                                # Also reclaim pins belonging to OTHER loaded models (e.g. CLIP 3 GB
+                                # Also reclaim pins belonging to OTHER read-only loaded models (e.g. CLIP 3 GB
                                 # still marked active in the same prompt while DiT is sampling!),
-                                # strictly never touching the current module's own model.
+                                # strictly never touching the current model OR writable KVCacheModel.
                                 cur_ps = getattr(module, "_pin_state", None)
                                 shortfall = (mm.TOTAL_PINNED_MEMORY + need) - max_pin + (128 << 20)
                                 for lm in list(getattr(mm, "current_loaded_models", ())):
@@ -332,6 +381,8 @@ def install() -> bool:
                                     if m_obj is None or not hasattr(m_obj, "partially_unload_ram"):
                                         continue
                                     rm = getattr(m_obj, "model", None)
+                                    if rm is not None and getattr(rm, "comfy_writable", False):
+                                        continue
                                     dp = getattr(rm, "dynamic_pins", None) if rm is not None else None
                                     if dp is not None and any(ps is cur_ps for ps in dp.values()):
                                         continue
@@ -348,12 +399,13 @@ def install() -> bool:
         pin_cap_gb_str = os.environ.get("SM89_MFLASH_PIN_CAP_GB", "auto").strip().lower()
         if pin_cap_gb_str and pin_cap_gb_str not in ("0", "off", "none") and not mm.DISABLE_PINNED_MEMORY:
             if pin_cap_gb_str == "auto":
+                _PIN_CAP_AUTO = True
                 avail_gb = _available_ram_bytes() / float(1 << 30)
                 if avail_gb > 0:
-                    # Leave >= 5.0 GiB OS/WDDM/Python headroom; clamp to [5.0, 9.0] GiB
-                    target_gb = max(5.0, min(9.0, avail_gb - 5.0))
+                    # Leave >= 5.0 GiB OS/WDDM/Python headroom; clamp to [4.5, 6.5] GiB so cuMemAllocHost never OOMs on WDDM
+                    target_gb = max(4.5, min(6.5, avail_gb - 5.0))
                 else:
-                    target_gb = 7.0
+                    target_gb = 5.5
             else:
                 target_gb = float(pin_cap_gb_str)
             cap_bytes = int(target_gb * (1 << 30))
