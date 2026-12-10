@@ -194,7 +194,7 @@ class _GpuDoubleBuffer:
     def __init__(self, device: torch.device, capacity_bytes: int):
         self.device = device
         self.capacity = capacity_bytes
-        with _pause_malloc_graph_ctx():
+        with _pause_malloc_graph_ctx(), torch.inference_mode(False), torch.no_grad():
             self.bufs = [
                 torch.empty((capacity_bytes,), dtype=torch.int8, device=device),
                 torch.empty((capacity_bytes,), dtype=torch.int8, device=device),
@@ -215,7 +215,7 @@ class _GpuDoubleBuffer:
 
     def get_w_scratch(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
         if self.w_scratch is None or self.w_scratch.numel() < numel or self.w_scratch.dtype != dtype:
-            with _pause_malloc_graph_ctx():
+            with _pause_malloc_graph_ctx(), torch.inference_mode(False), torch.no_grad():
                 self.w_scratch = torch.empty((numel,), dtype=dtype, device=self.device)
         return self.w_scratch
 
@@ -232,7 +232,7 @@ class _GpuDoubleBuffer:
         self._drain_pending()
         self.h2d_stream.synchronize()
         torch.cuda.current_stream(self.device).synchronize()
-        with _pause_malloc_graph_ctx():
+        with _pause_malloc_graph_ctx(), torch.inference_mode(False), torch.no_grad():
             self.bufs = [
                 torch.empty((need_bytes,), dtype=torch.int8, device=self.device),
                 torch.empty((need_bytes,), dtype=torch.int8, device=self.device),
@@ -264,13 +264,14 @@ class _GpuDoubleBuffer:
             src_cpu = entry.host_cpu
 
             def _stage_and_h2d():
-                # Ensure prior H2D from bounce_pinned[slot] completed before overwriting bounce_pinned[slot]
-                self.evt_h2d_done[slot].synchronize()
-                self.bounce_pinned[slot][:sz].copy_(src_cpu)
-                with torch.cuda.stream(self.h2d_stream):
-                    self.h2d_stream.wait_event(self.evt_comp_done[slot])
-                    self.bufs[slot][:sz].copy_(self.bounce_pinned[slot][:sz], non_blocking=True)
-                    self.evt_h2d_done[slot].record(self.h2d_stream)
+                with torch.no_grad():
+                    # Ensure prior H2D from bounce_pinned[slot] completed before overwriting bounce_pinned[slot]
+                    self.evt_h2d_done[slot].synchronize()
+                    self.bounce_pinned[slot][:sz].copy_(src_cpu)
+                    with torch.cuda.stream(self.h2d_stream):
+                        self.h2d_stream.wait_event(self.evt_comp_done[slot])
+                        self.bufs[slot][:sz].copy_(self.bounce_pinned[slot][:sz], non_blocking=True)
+                        self.evt_h2d_done[slot].record(self.h2d_stream)
 
             self.pending_fut[slot] = self.pool.submit(_stage_and_h2d)
         self.owner_id[slot] = entry.block_id
@@ -475,18 +476,25 @@ def _bake_block_into_slot(
         if tier != "none":
             try:
                 use_pin = (tier == "pinned")
-                with _pause_malloc_graph_ctx():
+                with _pause_malloc_graph_ctx(), torch.inference_mode(False), torch.no_grad():
                     host_cpu = torch.empty((total_bytes,), dtype=torch.int8, pin_memory=use_pin)
                 if use_pin:
-                    host_cpu.copy_(gpu_buf[:total_bytes], non_blocking=False)
+                    with torch.no_grad():
+                        host_cpu.copy_(gpu_buf[:total_bytes], non_blocking=False)
                 else:
                     # Fast D2H into bounce_pinned[slot], then offload host memcpy to background thread
                     # so page-faulting pageable RAM overlaps with Block i+1 GPU compute & NVMe read!
-                    db.bounce_pinned[slot][:total_bytes].copy_(gpu_buf[:total_bytes], non_blocking=False)
+                    with torch.no_grad():
+                        db.bounce_pinned[slot][:total_bytes].copy_(gpu_buf[:total_bytes], non_blocking=False)
                     sz_cp = total_bytes
                     dst_cp = host_cpu
                     src_b = db.bounce_pinned[slot]
-                    db.pending_fut[slot] = db.pool.submit(lambda d=dst_cp, s=src_b, n=sz_cp: d.copy_(s[:n]))
+
+                    def _bg_copy_to_host(d=dst_cp, s=src_b, n=sz_cp):
+                        with torch.no_grad():
+                            d.copy_(s[:n])
+
+                    db.pending_fut[slot] = db.pool.submit(_bg_copy_to_host)
                 entry = _BakedBlock(bid, fp, host_cpu, use_pin, slices_tuple, scales_tuple)
                 _BLOCK_CACHE[bid] = entry
                 _CACHED_BYTES += total_bytes
