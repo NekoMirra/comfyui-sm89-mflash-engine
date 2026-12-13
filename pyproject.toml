@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-sm89-mflash-engine"
+description = "SM89 0-spill PTX Tensor Core + MFlashKV-inspired NVMe/Pinned/VRAM 3-tier streaming engine for ComfyUI. 5.3x faster 20GB FP8 Qwen-Image on 8GB VRAM."
+version = "0.1.0" # TODO: align with the latest release tag before publishing
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/NekoMirra/comfyui-sm89-mflash-engine"
+
+[tool.comfy]
+PublisherId = "" # TODO: fill in after registering at registry.comfy.org
+DisplayName = "SM89 PTX + MFlashKV Engine"
+Icon = ""
